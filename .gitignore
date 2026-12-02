@@ -6,6 +6,13 @@ APICache/
 runs/
 HaluEvalData/
 
+# Virtual environment and downloaded model weights: large, and rebuilt by the setup steps.
+.venv/
+Models/
+
+# Papers, slides and notes: kept locally, not shared through GitHub.
+Resources/
+
 # Python and editor clutter.
 __pycache__/
 .ipynb_checkpoints/
