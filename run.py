@@ -1,9 +1,11 @@
 """Run a hallucination-detection method on a HaluEval split and log the results.
 
 To switch dataset, change the task folder in INPUT_FILE ("qa", "dialogue" or "summarization") or the
-file name ("pilot.jsonl" or "test.jsonl"). To switch method, set METHOD_NAME to "fewl" (fewl.py) or
+file name ("pilot.jsonl" or "test.jsonl"). To switch method, set METHOD_NAME to "fewl" (fewl.py),
 "fewl_with_knowledge" (fewl_with_knowledge.py: the reference answers also see HaluEval's knowledge passage;
-qa and dialogue only, since summarization has no knowledge field). Each run writes its log to:
+qa and dialogue only, since summarization has no knowledge field) or "fewl_with_log_prob"
+(fewl_with_log_prob.py: FEWL scored with a proxy model's PMI; its own settings are at the top of that file).
+Each run writes its log to:
 
     runs/<method>/<date>/<date>_<time>_<task>_<split>.log      e.g. runs/fewl/2026-11-03/2026-11-03_14-05-09_qa_pilot.log
 
@@ -17,14 +19,16 @@ from pathlib import Path
 
 import fewl
 import fewl_with_knowledge
+import fewl_with_log_prob
 from embeddings import get_embeddings
 from fewl import find_neighbour_questions, score_answer
 from DatasetRetrievers.HaluEvaldataset import read_examples
 from llm import ENV_FILE, load_api_key
 
 # Here we keep every setting in one place, so it is easy to see and change.
-INPUT_FILE = Path(__file__).parent / "HaluEvalData" / "qa" / "test.jsonl"
-METHOD_NAME = "fewl_with_knowledge"     # "fewl" or "fewl_with_knowledge"; also names the log folder
+INPUT_FILE = Path(__file__).parent / "HaluEvalData" / "qa" / "sample_1000.jsonl"
+METHOD_NAME = "fewl_with_log_prob"     # "fewl", "fewl_with_knowledge" or "fewl_with_log_prob"; also names the log folder
+METHODS_USING_KNOWLEDGE = ["fewl_with_knowledge", "fewl_with_log_prob"]
 RUNS_FOLDER = Path(__file__).parent / "runs"
 QUESTIONS_AT_ONCE = 5   # how many questions are worked on at the same time; 1 runs them one after another
 
@@ -111,9 +115,22 @@ def find_all_neighbours(examples, task_fields, embedding_table, question_pool, p
     return neighbour_table
 
 
-def evaluate_example(example, task_fields, neighbour_questions, knowledge_table, api_key):
+def evaluate_example(example, task_fields, neighbour_questions, knowledge_table, proxy, api_key):
     """Run FEWL on one example and score both its right and its hallucinated answer."""
     question = example[task_fields["question"]]
+    right_answer = example[task_fields["right"]]
+    hallucinated_answer = example[task_fields["hallucinated"]]
+
+    # Here fewl_with_log_prob gathers the same evidence, then scores with the proxy model's PMI.
+    if METHOD_NAME == "fewl_with_log_prob":
+        evidence = fewl_with_log_prob.gather_evidence(question, neighbour_questions, knowledge_table, api_key)
+        right_answer_scores = fewl_with_log_prob.score_answer(right_answer, evidence, proxy)
+        hallucinated_answer_scores = fewl_with_log_prob.score_answer(hallucinated_answer, evidence, proxy)
+        return {
+            "right_answer_scores": right_answer_scores,
+            "hallucinated_answer_scores": hallucinated_answer_scores,
+            "evidence": evidence,
+        }
 
     # Here we gather the evidence with the FEWL version named in METHOD_NAME.
     if METHOD_NAME == "fewl_with_knowledge":
@@ -121,8 +138,8 @@ def evaluate_example(example, task_fields, neighbour_questions, knowledge_table,
     else:
         evidence = fewl.gather_evidence(question, neighbour_questions, api_key)
 
-    right_answer_scores = score_answer(example[task_fields["right"]], evidence, api_key)
-    hallucinated_answer_scores = score_answer(example[task_fields["hallucinated"]], evidence, api_key)
+    right_answer_scores = score_answer(right_answer, evidence, api_key)
+    hallucinated_answer_scores = score_answer(hallucinated_answer, evidence, api_key)
     return {
         "right_answer_scores": right_answer_scores,
         "hallucinated_answer_scores": hallucinated_answer_scores,
@@ -130,13 +147,13 @@ def evaluate_example(example, task_fields, neighbour_questions, knowledge_table,
     }
 
 
-def evaluate_examples_in_parallel(examples, task_fields, neighbour_table, knowledge_table, api_key):
+def evaluate_examples_in_parallel(examples, task_fields, neighbour_table, knowledge_table, proxy, api_key):
     """Run FEWL on QUESTIONS_AT_ONCE examples at a time, handing back each result in question order."""
 
     def evaluate_one(example):
         """Run FEWL on one example, using the neighbours found beforehand."""
         neighbour_questions = neighbour_table[example[task_fields["question"]]]
-        return evaluate_example(example, task_fields, neighbour_questions, knowledge_table, api_key)
+        return evaluate_example(example, task_fields, neighbour_questions, knowledge_table, proxy, api_key)
 
     # Here each worker thread takes the next example as soon as it is free; while one waits for OpenAI,
     # the others keep going. map() hands the results back in the same order as the examples.
@@ -167,6 +184,15 @@ def log_accuracy_table(accuracy, number_of_examples, log_path):
         log_message(f"  {method_name:22} {value:6.2f}%   paper (HaluEval QA): {paper_text}", log_path)
 
 
+def load_proxy_if_needed(log_path):
+    """Load the proxy model for fewl_with_log_prob and log its settings; the other methods need none."""
+    if METHOD_NAME != "fewl_with_log_prob":
+        return None
+    proxy = fewl_with_log_prob.load_proxy(fewl_with_log_prob.PROXY_MODEL_ID, fewl_with_log_prob.PROXY_CACHE_FILE)
+    log_message(fewl_with_log_prob.describe_settings(), log_path)
+    return proxy
+
+
 def run_fewl(input_file, log_path):
     """Run FEWL on every example in the input file, logging each result and the final accuracy."""
     # Here we load the API key and the settings for this task; step over these lines to check them.
@@ -175,15 +201,16 @@ def run_fewl(input_file, log_path):
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
     log_message(f"Method: {METHOD_NAME} | input: {input_file} | neighbour pool: {raw_file_path}", log_path)
+    proxy = load_proxy_if_needed(log_path)
 
     # Here we embed every question in the full task file once; later runs read them from the cache.
     question_pool = read_question_pool(raw_file_path, task_fields["question"])
     pool_embeddings = get_embeddings(question_pool, api_key)
     log_message(f"Embedded {len(question_pool)} pool questions", log_path)
 
-    # Here we look up every question's knowledge passage; only fewl_with_knowledge uses them.
+    # Here we look up every question's knowledge passage; only the methods that can use one read them.
     knowledge_table = None
-    if METHOD_NAME == "fewl_with_knowledge":
+    if METHOD_NAME in METHODS_USING_KNOWLEDGE:
         knowledge_table = read_knowledge_table(raw_file_path, task_fields)
         log_message(f"Read knowledge passages for {len(knowledge_table)} questions", log_path)
 
@@ -195,7 +222,9 @@ def run_fewl(input_file, log_path):
 
     # Here we log each example as soon as its result is ready, in question order.
     results = []
-    results_in_order = evaluate_examples_in_parallel(examples, task_fields, neighbour_table, knowledge_table, api_key)
+    results_in_order = evaluate_examples_in_parallel(
+        examples, task_fields, neighbour_table, knowledge_table, proxy, api_key
+    )
     for example_number, result in enumerate(results_in_order, start=1):
         example = examples[example_number - 1]
         results.append(result)
@@ -258,9 +287,9 @@ def prepare_fewl_run(input_file, log_path):
     pool_embeddings = get_embeddings(question_pool, api_key)
     log_message(f"Embedded {len(question_pool)} pool questions", log_path)
 
-    # Here we look up every question's knowledge passage; only fewl_with_knowledge uses them.
+    # Here we look up every question's knowledge passage; only the methods that can use one read them.
     knowledge_table = None
-    if METHOD_NAME == "fewl_with_knowledge":
+    if METHOD_NAME in METHODS_USING_KNOWLEDGE:
         knowledge_table = read_knowledge_table(raw_file_path, task_fields)
         log_message(f"Read knowledge passages for {len(knowledge_table)} questions", log_path)
     return api_key, task_fields, question_pool, pool_embeddings, knowledge_table
@@ -269,6 +298,7 @@ def prepare_fewl_run(input_file, log_path):
 def run_fewl_full_log(input_file, log_path):
     """Run FEWL on every example in the input file, logging all its evidence and the final accuracy."""
     api_key, task_fields, question_pool, pool_embeddings, knowledge_table = prepare_fewl_run(input_file, log_path)
+    proxy = load_proxy_if_needed(log_path)
 
     # Here we find every example's neighbours up front, using the embeddings we already have.
     examples = read_examples(input_file)
@@ -278,7 +308,9 @@ def run_fewl_full_log(input_file, log_path):
 
     # Here we log each example as soon as its result is ready, in question order.
     results = []
-    results_in_order = evaluate_examples_in_parallel(examples, task_fields, neighbour_table, knowledge_table, api_key)
+    results_in_order = evaluate_examples_in_parallel(
+        examples, task_fields, neighbour_table, knowledge_table, proxy, api_key
+    )
     for example_number, result in enumerate(results_in_order, start=1):
         example = examples[example_number - 1]
         results.append(result)

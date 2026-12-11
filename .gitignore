@@ -1,8 +1,9 @@
 # Secrets: the OpenAI API key must never reach GitHub.
 .env
 
-# Saved API replies, run logs and downloaded data: large, and rebuilt by the code.
+# Saved API replies, proxy-model results, run logs and downloaded data: large, and rebuilt by the code.
 APICache/
+ProxyCache/
 runs/
 HaluEvalData/
 
