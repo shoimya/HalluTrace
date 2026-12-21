@@ -26,7 +26,7 @@ from DatasetRetrievers.HaluEvaldataset import read_examples
 from llm import ENV_FILE, load_api_key
 
 # Here we keep every setting in one place, so it is easy to see and change.
-INPUT_FILE = Path(__file__).parent / "HaluEvalData" / "qa" / "sample_1000.jsonl"
+INPUT_FILE = Path(__file__).parent / "HaluEvalData" / "qa" / "sample_100.jsonl"
 METHOD_NAME = "fewl_with_log_prob"     # "fewl", "fewl_with_knowledge" or "fewl_with_log_prob"; also names the log folder
 METHODS_USING_KNOWLEDGE = ["fewl_with_knowledge", "fewl_with_log_prob"]
 RUNS_FOLDER = Path(__file__).parent / "runs"

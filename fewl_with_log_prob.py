@@ -61,7 +61,7 @@ from pathlib import Path
 REPO_FOLDER = Path(__file__).parent
 MODELS_FOLDER = REPO_FOLDER / "Models"
 PROXY_CACHE_FILE = REPO_FOLDER / "ProxyCache" / "proxy_log_probabilities.sqlite"
-PROXY_MODEL_ID = "Qwen/Qwen2.5-1.5B"         # swap in any Hugging Face causal language model id
+PROXY_MODEL_ID = "Qwen/Qwen3-4B-Base"        # swap in any Hugging Face causal language model id (was "Qwen/Qwen2.5-1.5B")
 GIVE_KNOWLEDGE_TO_REFERENCE_MODEL = True     # True: reference answers come from fewl_with_knowledge.py
 GIVE_KNOWLEDGE_TO_PROXY_MODEL = True         # True: the proxy model also reads the knowledge passage
 PMI_DIRECTION = "reverse"                    # "reverse" (main version) or "forward"
@@ -89,13 +89,18 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import fewl
 import fewl_with_knowledge
 
-PROXY_MODEL_PRECISION = torch.float32        # full precision: no quantization, no half precision
+# Here float32 matches every earlier run. If the GPU runs out of memory, use torch.bfloat16: the weights
+# are published in bfloat16, so that is not quantization (4B needs ~16 GB in float32, ~8 GB in bfloat16).
+PROXY_MODEL_PRECISION = torch.float32
 
 
 # ----- Loading the proxy model and its cache -----
 
 def pick_device():
-    """Use the Mac's GPU ("mps") when it is available, otherwise the CPU."""
+    """Use an NVIDIA GPU ("cuda") or the Mac's GPU ("mps") when one is available, otherwise the CPU."""
+    # Here the lab VM's NVIDIA GPU is tried first; the Mac has none, so it falls through to "mps".
+    if torch.cuda.is_available():
+        return "cuda"
     if torch.backends.mps.is_available():
         return "mps"
     return "cpu"
