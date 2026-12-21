@@ -30,12 +30,13 @@ equations (tickets 04, 05 and 06):
 The reference answers, wrong/corrected pairs and expertise weights still come from fewl.py or
 fewl_with_knowledge.py (and so from the API cache). Only the scoring is new.
 
-Three settings at the top control the experiment:
+These settings at the top control the experiment:
     PROXY_MODEL_ID                       any Hugging Face causal language model, e.g. "Qwen/Qwen2.5-0.5B"
                                          (it must accept logits_to_keep, as recent transformers models do;
                                          a new model is downloaded into Models/ on first use)
     GIVE_KNOWLEDGE_TO_REFERENCE_MODEL    True: gpt-4.1-mini sees HaluEval's knowledge passage
     GIVE_KNOWLEDGE_TO_PROXY_MODEL        True: the proxy model's prompts start with the knowledge passage
+    PROMPT_WORDING                       "original" or "natural": which set of PROMPT_WORDINGS the proxy reads
 
 Every proxy result (the log-probability of each target token) is saved in ProxyCache/, keyed by model,
 prompt and target, so the same forward pass is never run twice.
@@ -61,20 +62,36 @@ from pathlib import Path
 REPO_FOLDER = Path(__file__).parent
 MODELS_FOLDER = REPO_FOLDER / "Models"
 PROXY_CACHE_FILE = REPO_FOLDER / "ProxyCache" / "proxy_log_probabilities.sqlite"
-PROXY_MODEL_ID = "Qwen/Qwen3-4B-Base"        # swap in any Hugging Face causal language model id (was "Qwen/Qwen2.5-1.5B")
+PROXY_MODEL_ID = "Qwen/Qwen2.5-1.5B"         # swap in any Hugging Face causal language model id (the VM uses "Qwen/Qwen3-4B-Base")
 GIVE_KNOWLEDGE_TO_REFERENCE_MODEL = True     # True: reference answers come from fewl_with_knowledge.py
 GIVE_KNOWLEDGE_TO_PROXY_MODEL = True         # True: the proxy model also reads the knowledge passage
 PMI_DIRECTION = "reverse"                    # "reverse" (main version) or "forward"
+PROMPT_WORDING = "natural"                   # "original" (every run before 21 Dec 2026) or "natural"; see PROMPT_WORDINGS
 BETA = 1.0                                   # T(s) = 0.5 x tanh(BETA x s); to be tuned on the tuning split
 PROXY_BATCH_SIZE = 8                         # prompts per forward pass; lower it if memory runs out
 
-# Here are the proxy prompts. Within one direction the two prompts differ by one line only, so the PMI
-# measures that line and nothing else. The target text is added after the last colon, after one space.
+# Here are the proxy prompts, one set per wording. Within one direction the two prompts differ by one
+# line only, so the PMI measures that line and nothing else. The target text is added at the end,
+# after one space.
+#   "original": labelled lines ("Answer:", "Reference answer:").
+#   "natural":  plain sentences a base model sees often in web text. The extra line says what someone
+#               else answered, and the scored text completes "The answer is". Both directions use the
+#               same two prompts; only which text is scored and which is the extra line swaps.
 KNOWLEDGE_LINE = "Knowledge: {knowledge}\n"
-FORWARD_PRIOR_PROMPT = "{knowledge_line}Question: {question}\nAnswer:"
-FORWARD_WITH_REFERENCE_PROMPT = "{knowledge_line}Question: {question}\nReference answer: {reference}\nAnswer:"
-REVERSE_PRIOR_PROMPT = "{knowledge_line}Question: {question}\nReference answer:"
-REVERSE_WITH_CANDIDATE_PROMPT = "{knowledge_line}Question: {question}\nAnswer: {candidate}\nReference answer:"
+PROMPT_WORDINGS = {
+    "original": {
+        "forward_prior": "{knowledge_line}Question: {question}\nAnswer:",
+        "forward_with_reference": "{knowledge_line}Question: {question}\nReference answer: {reference}\nAnswer:",
+        "reverse_prior": "{knowledge_line}Question: {question}\nReference answer:",
+        "reverse_with_candidate": "{knowledge_line}Question: {question}\nAnswer: {candidate}\nReference answer:",
+    },
+    "natural": {
+        "forward_prior": "{knowledge_line}Question: {question}\nThe answer is",
+        "forward_with_reference": "{knowledge_line}Question: {question}\nSomeone said the answer is {reference}.\nThe answer is",
+        "reverse_prior": "{knowledge_line}Question: {question}\nThe answer is",
+        "reverse_with_candidate": "{knowledge_line}Question: {question}\nSomeone said the answer is {candidate}.\nThe answer is",
+    },
+}
 TARGET_SEPARATOR = " "
 
 # Here we tell Hugging Face to keep downloaded models inside the repo, not in the home folder.
@@ -149,7 +166,8 @@ def load_proxy(model_id, cache_file):
 
 def describe_settings():
     """One line naming every setting that changes the scores, for the top of a run's log."""
-    return (f"Proxy model: {PROXY_MODEL_ID} | PMI direction: {PMI_DIRECTION} | BETA: {BETA} | "
+    return (f"Proxy model: {PROXY_MODEL_ID} | PMI direction: {PMI_DIRECTION} | "
+            f"prompt wording: {PROMPT_WORDING} | BETA: {BETA} | "
             f"knowledge to reference model: {GIVE_KNOWLEDGE_TO_REFERENCE_MODEL} | "
             f"knowledge to proxy model: {GIVE_KNOWLEDGE_TO_PROXY_MODEL}")
 
@@ -305,20 +323,23 @@ def build_knowledge_line(knowledge):
 
 
 def build_prompt_pairs(question, knowledge_line, candidate, reference):
-    """The (prompt, target) pairs with and without the extra line, for the direction in PMI_DIRECTION."""
+    """The (prompt, target) pairs with and without the extra line, for PMI_DIRECTION and PROMPT_WORDING."""
+    # Here we pick the set of prompts named by the PROMPT_WORDING setting.
+    prompts = PROMPT_WORDINGS[PROMPT_WORDING]
+
     if PMI_DIRECTION == "forward":
         # Here the candidate is scored, and the reference is the extra line.
-        with_line = FORWARD_WITH_REFERENCE_PROMPT.format(
+        with_line = prompts["forward_with_reference"].format(
             knowledge_line=knowledge_line, question=question, reference=reference
         )
-        without_line = FORWARD_PRIOR_PROMPT.format(knowledge_line=knowledge_line, question=question)
+        without_line = prompts["forward_prior"].format(knowledge_line=knowledge_line, question=question)
         return (with_line, candidate), (without_line, candidate)
 
     # Here the reference is scored, and the candidate is the extra line.
-    with_line = REVERSE_WITH_CANDIDATE_PROMPT.format(
+    with_line = prompts["reverse_with_candidate"].format(
         knowledge_line=knowledge_line, question=question, candidate=candidate
     )
-    without_line = REVERSE_PRIOR_PROMPT.format(knowledge_line=knowledge_line, question=question)
+    without_line = prompts["reverse_prior"].format(knowledge_line=knowledge_line, question=question)
     return (with_line, reference), (without_line, reference)
 
 
