@@ -27,6 +27,23 @@ equations (tickets 04, 05 and 06):
            evaluated question; only the reference line changes.
     w_i  = FEWL's expertise weights, unchanged from fewl.py.
 
+TOKEN_AGGREGATION picks how the per-token values of one scored text become one PMI number s.
+With d_t = lp_t(with the extra line) - lp_t(without it) for token t, and lp_t a token's log-probability:
+
+    "mean"          s = mean_t d_t                    (every run before 22 Dec 2026)
+    "minimum"       s = min_t d_t                     (one contradicted token is enough)
+    "first_token"   s = d_1                           (the first token carries the most signal)
+    "log_odds"      s = mean_t [ o_t(with) - o_t(without) ],  o_t = lp_t - log(1 - exp(lp_t))
+                                                      (near p = 1, log p hardly moves but log(1 - p) does)
+
+PENALTY_STYLE picks how a PMI s is compared with its neighbour PMIs s_1 ... s_K. It changes the
+fewl_section_3_1 and single_with_penalty rows; the two Eq. 1 rows stay exactly as the paper prints them.
+
+    "squash_then_subtract"     T(s) - mean_k T(s_k)                       (every run before 22 Dec 2026)
+    "subtract_before_squash"   T( s - mean_k s_k )                        (remove the candidate's general shift first)
+    "z_score"                  ( s - mean_k s_k ) / max( sd_k s_k, SPREAD_FLOOR )
+    "rank"                     ( number of k with s_k < s ) / K
+
 The reference answers, wrong/corrected pairs and expertise weights still come from fewl.py or
 fewl_with_knowledge.py (and so from the API cache). Only the scoring is new.
 
@@ -37,6 +54,8 @@ These settings at the top control the experiment:
     GIVE_KNOWLEDGE_TO_REFERENCE_MODEL    True: gpt-4.1-mini sees HaluEval's knowledge passage
     GIVE_KNOWLEDGE_TO_PROXY_MODEL        True: the proxy model's prompts start with the knowledge passage
     PROMPT_WORDING                       "original" or "natural": which set of PROMPT_WORDINGS the proxy reads
+    TOKEN_AGGREGATION                    "mean", "minimum", "first_token" or "log_odds" (see above)
+    PENALTY_STYLE                        "squash_then_subtract", "subtract_before_squash", "z_score" or "rank"
 
 Every proxy result (the log-probability of each target token) is saved in ProxyCache/, keyed by model,
 prompt and target, so the same forward pass is never run twice.
@@ -54,6 +73,7 @@ import json
 import math
 import os
 import sqlite3
+import statistics
 import threading
 import time
 from pathlib import Path
@@ -67,7 +87,11 @@ GIVE_KNOWLEDGE_TO_REFERENCE_MODEL = True     # True: reference answers come from
 GIVE_KNOWLEDGE_TO_PROXY_MODEL = True         # True: the proxy model also reads the knowledge passage
 PMI_DIRECTION = "reverse"                    # "reverse" (main version) or "forward"
 PROMPT_WORDING = "natural"                   # "original" (every run before 21 Dec 2026) or "natural"; see PROMPT_WORDINGS
+TOKEN_AGGREGATION = "mean"                   # "mean" (every run before 22 Dec 2026), "minimum", "first_token" or "log_odds"
+PENALTY_STYLE = "squash_then_subtract"       # "squash_then_subtract" (every run before 22 Dec 2026), "subtract_before_squash", "z_score" or "rank"
 BETA = 1.0                                   # T(s) = 0.5 x tanh(BETA x s); to be tuned on the tuning split
+SPREAD_FLOOR = 0.05                          # smallest spread the "z_score" penalty divides by, so a flat row cannot blow up
+LOG_PROBABILITY_CEILING = -1e-7              # "log_odds" caps lp here, because log(1 - exp(0)) is minus infinity
 PROXY_BATCH_SIZE = 8                         # prompts per forward pass; lower it if memory runs out
 
 # Here are the proxy prompts, one set per wording. Within one direction the two prompts differ by one
@@ -167,7 +191,8 @@ def load_proxy(model_id, cache_file):
 def describe_settings():
     """One line naming every setting that changes the scores, for the top of a run's log."""
     return (f"Proxy model: {PROXY_MODEL_ID} | PMI direction: {PMI_DIRECTION} | "
-            f"prompt wording: {PROMPT_WORDING} | BETA: {BETA} | "
+            f"prompt wording: {PROMPT_WORDING} | token aggregation: {TOKEN_AGGREGATION} | "
+            f"penalty style: {PENALTY_STYLE} | BETA: {BETA} | "
             f"knowledge to reference model: {GIVE_KNOWLEDGE_TO_REFERENCE_MODEL} | "
             f"knowledge to proxy model: {GIVE_KNOWLEDGE_TO_PROXY_MODEL}")
 
@@ -313,6 +338,41 @@ def average(values):
     return sum(values) / len(values)
 
 
+def log_odds(log_probability):
+    """o = log p - log(1 - p): a scale that keeps moving when p is close to 1."""
+    capped = min(log_probability, LOG_PROBABILITY_CEILING)
+
+    # Here expm1 computes exp(x) - 1 accurately for x near 0, so 1 - p does not round to 0.
+    return capped - math.log(-math.expm1(capped))
+
+
+def compute_log_odds_differences(log_probabilities_with, log_probabilities_without):
+    """Per-token change in log-odds once the extra line was added."""
+    differences = []
+    for with_line, without_line in zip(log_probabilities_with, log_probabilities_without):
+        differences.append(log_odds(with_line) - log_odds(without_line))
+    return differences
+
+
+def aggregate_token_pmis(log_probabilities_with, log_probabilities_without, token_aggregation):
+    """One PMI number from a text's per-token log-probabilities, combined the way token_aggregation names."""
+    if token_aggregation == "log_odds":
+        return average(compute_log_odds_differences(log_probabilities_with, log_probabilities_without))
+
+    differences = compute_token_differences(log_probabilities_with, log_probabilities_without)
+
+    # Here an empty text carries no evidence, so its PMI is 0 whichever way is chosen.
+    if not differences:
+        return 0.0
+    if token_aggregation == "mean":
+        return average(differences)
+    if token_aggregation == "minimum":
+        return min(differences)
+    if token_aggregation == "first_token":
+        return differences[0]
+    raise ValueError(f"Unknown token aggregation {token_aggregation!r}; see TOKEN_AGGREGATION.")
+
+
 # ----- PMI between a candidate answer and reference answers (tickets 05 and 06) -----
 
 def build_knowledge_line(knowledge):
@@ -343,8 +403,8 @@ def build_prompt_pairs(question, knowledge_line, candidate, reference):
     return (with_line, reference), (without_line, reference)
 
 
-def compute_token_pmis(question, knowledge_line, candidate, references, proxy):
-    """For each reference, the per-token PMI between the candidate and that reference."""
+def get_reference_log_probabilities(question, knowledge_line, candidate, references, proxy):
+    """For each reference, the scored text's token log-probabilities with and without the extra line."""
     # Here we list every prompt the proxy has to read, so they can all go through in a few batches.
     prompt_target_pairs = []
     for reference in references:
@@ -355,19 +415,29 @@ def compute_token_pmis(question, knowledge_line, candidate, references, proxy):
     all_log_probabilities = get_token_log_probabilities(prompt_target_pairs, proxy)
 
     # Here the results come back in pairs: "with the extra line", then "without it".
-    token_pmis = []
+    log_probability_pairs = []
     for reference_index in range(len(references)):
         log_probabilities_with = all_log_probabilities[2 * reference_index]
         log_probabilities_without = all_log_probabilities[2 * reference_index + 1]
+        log_probability_pairs.append((log_probabilities_with, log_probabilities_without))
+    return log_probability_pairs
+
+
+def compute_token_pmis(question, knowledge_line, candidate, references, proxy):
+    """For each reference, the per-token PMI between the candidate and that reference."""
+    token_pmis = []
+    log_probability_pairs = get_reference_log_probabilities(question, knowledge_line, candidate, references, proxy)
+    for log_probabilities_with, log_probabilities_without in log_probability_pairs:
         token_pmis.append(compute_token_differences(log_probabilities_with, log_probabilities_without))
     return token_pmis
 
 
 def compute_pmis(question, knowledge_line, candidate, references, proxy):
-    """For each reference, one PMI number: the average of its per-token PMIs."""
+    """For each reference, one PMI number, combined from its tokens the way TOKEN_AGGREGATION names."""
     pmis = []
-    for token_pmis in compute_token_pmis(question, knowledge_line, candidate, references, proxy):
-        pmis.append(average(token_pmis))
+    log_probability_pairs = get_reference_log_probabilities(question, knowledge_line, candidate, references, proxy)
+    for log_probabilities_with, log_probabilities_without in log_probability_pairs:
+        pmis.append(aggregate_token_pmis(log_probabilities_with, log_probabilities_without, TOKEN_AGGREGATION))
     return pmis
 
 
@@ -411,6 +481,27 @@ def squash_each(values):
     return squashed
 
 
+def apply_penalty(pmi, neighbour_pmis, penalty_style):
+    """Compare one PMI with its neighbour PMIs s_1 ... s_K, the way penalty_style names (see the top of the file)."""
+    if penalty_style == "squash_then_subtract":
+        return squash(pmi) - average(squash_each(neighbour_pmis))
+
+    # Here "shift" is how much more the candidate raises this reference than it raises unrelated answers.
+    shift = pmi - average(neighbour_pmis)
+    if penalty_style == "subtract_before_squash":
+        return squash(shift)
+    if penalty_style == "z_score":
+        spread = max(statistics.pstdev(neighbour_pmis), SPREAD_FLOOR)
+        return shift / spread
+    if penalty_style == "rank":
+        number_below = 0
+        for neighbour_pmi in neighbour_pmis:
+            if neighbour_pmi < pmi:
+                number_below += 1
+        return number_below / len(neighbour_pmis)
+    raise ValueError(f"Unknown penalty style {penalty_style!r}; see PENALTY_STYLE.")
+
+
 def compute_eq1_printed(reference_pmis, neighbour_pmi_table, weights):
     """Equation 1 as printed: (1/N) sum_i [ T(w_i x s_i) - T(mean_k s_ik) ]."""
     per_reference_scores = []
@@ -437,11 +528,12 @@ def compute_eq1_corrected(reference_pmis, neighbour_pmi_table, weights):
 
 
 def compute_section_3_1(reference_pmis, neighbour_pmi_table, weights):
-    """Section 3.1: sum_i w_i [ T(s_i) - mean_k T(s_ik) ]."""
+    """Section 3.1: sum_i w_i x penalty(s_i, s_i1 ... s_iK); with "squash_then_subtract" that is
+    sum_i w_i [ T(s_i) - mean_k T(s_ik) ], as in the paper."""
     total_score = 0.0
     for reference_index, (pmi, weight) in enumerate(zip(reference_pmis, weights)):
-        laziness_penalty = average(squash_each(column(neighbour_pmi_table, reference_index)))
-        total_score += weight * (squash(pmi) - laziness_penalty)
+        neighbour_pmis = column(neighbour_pmi_table, reference_index)
+        total_score += weight * apply_penalty(pmi, neighbour_pmis, PENALTY_STYLE)
     return total_score
 
 
@@ -477,7 +569,7 @@ def score_answer(answer, evidence, proxy):
     weights = evidence["expertise_weights"]
     return {
         "single_no_penalty": squash(single_pmi),
-        "single_with_penalty": squash(single_pmi) - average(squash_each(neighbour_single_pmis)),
+        "single_with_penalty": apply_penalty(single_pmi, neighbour_single_pmis, PENALTY_STYLE),
         # Here "multi" is Section 3.1 with equal weights and no neighbour penalty: the mean of T(s_i).
         "multi_no_penalty": average(squash_each(reference_pmis)),
         "fewl": compute_eq1_printed(reference_pmis, neighbour_pmi_table, weights),
@@ -496,7 +588,7 @@ def print_token_pmis(question, knowledge_line, candidate, reference, proxy):
     scored_text = candidate if PMI_DIRECTION == "forward" else reference
     token_ids = proxy["tokenizer"](TARGET_SEPARATOR + scored_text, add_special_tokens=False)["input_ids"]
 
-    print(f"  candidate {candidate!r} vs reference {reference!r}: PMI {average(token_pmis):+.3f}")
+    print(f"  candidate {candidate!r} vs reference {reference!r}: mean PMI {average(token_pmis):+.3f}")
     for token_id, token_pmi in zip(token_ids, token_pmis):
         print(f"      {proxy['tokenizer'].decode([token_id])!r:16} {token_pmi:+.3f}")
 
