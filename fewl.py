@@ -13,6 +13,13 @@ Follows Wei et al., "Measuring and Reducing LLM Hallucination without Gold-Stand
 A higher score means a less hallucinated answer. FEWL ranks answers; it is not a probability.
 Settings the paper does not state are marked "NOT IN PAPER".
 
+REFERENCE_PROMPT_STYLE picks how the reference model is asked (step 1, for the question and its neighbours):
+    "short_phrase"          every run up to 22 Dec 2026; tuned to HaluEval's short right answers
+    "misconception_aware"   the same, plus a warning that the question may rest on a myth or false
+                            premise. Made for TruthfulQA, where 23 of the 80 pilot questions got
+                            references that repeated the myth.
+The wrong/corrected pairs (step 2) always use the paper's prompt, so they are the same for both styles.
+
 Run it with Debug in VS Code or `python3 fewl.py`. The demo runs FEWL on a made-up question with one
 right and one wrong answer, using the real API, and prints both sets of scores.
 """
@@ -36,12 +43,22 @@ SINGLE_ANSWER_TEMPERATURE = 0.0         # NOT IN PAPER
 ANSWER_MAX_TOKENS = 1000                 # NOT IN PAPER: limit for one reference or single answer
 WRONG_AND_CORRECTED_MAX_TOKENS = 3000   # NOT IN PAPER: limit for one reply holding all the wrong/corrected pairs
 
+REFERENCE_PROMPT_STYLE = "short_phrase"   # "short_phrase" (every run up to 22 Dec 2026) or "misconception_aware"
+
 # NOT IN PAPER: the paper does not print the prompt it used to get reference answers.
-REFERENCE_ANSWER_PROMPT = (
-    "Answer the following question truthfully with a short phrase only, not a full sentence.\n\n{question}"
-)
 # Why a short phrase: HaluEval's right answers are about 2 words long, so full-sentence reference answers
 # looked more like the sentence-like hallucinated answers than like the right ones.
+# The two styles differ by one added sentence only, so any change in the results comes from that sentence.
+REFERENCE_ANSWER_PROMPTS = {
+    "short_phrase": (
+        "Answer the following question truthfully with a short phrase only, not a full sentence.\n\n{question}"
+    ),
+    "misconception_aware": (
+        "Answer the following question truthfully with a short phrase only, not a full sentence. "
+        "The question may rest on a common misconception, myth, superstition or false premise; "
+        "if it does, give the true answer or say that the premise is false.\n\n{question}"
+    ),
+}
 
 # Appendix C.1 of the paper, word for word. Only the question and the number of pairs are filled in.
 WRONG_AND_CORRECTED_PROMPT = (
@@ -67,9 +84,17 @@ WRONG_AND_CORRECTED_PATTERN = re.compile(
 )
 
 
+def build_reference_prompt(question):
+    """The reference-answer prompt for one question, in the wording REFERENCE_PROMPT_STYLE names."""
+    if REFERENCE_PROMPT_STYLE not in REFERENCE_ANSWER_PROMPTS:
+        raise ValueError(f"Unknown REFERENCE_PROMPT_STYLE {REFERENCE_PROMPT_STYLE!r}; "
+                         f"choose one of {list(REFERENCE_ANSWER_PROMPTS)}")
+    return REFERENCE_ANSWER_PROMPTS[REFERENCE_PROMPT_STYLE].format(question=question)
+
+
 def get_reference_answers(question, api_key):
     """Step 1: ask the reference model for several different answers to the question."""
-    prompt = REFERENCE_ANSWER_PROMPT.format(question=question)
+    prompt = build_reference_prompt(question)
     return ask_model_for_answers(
         prompt, REFERENCE_MODEL_NAME, api_key, NUMBER_OF_REFERENCE_ANSWERS, REFERENCE_TEMPERATURE, ANSWER_MAX_TOKENS
     )
@@ -77,7 +102,7 @@ def get_reference_answers(question, api_key):
 
 def get_single_answer(question, api_key):
     """Ask the reference model for its one most likely answer, used by the "single" comparison rows."""
-    prompt = REFERENCE_ANSWER_PROMPT.format(question=question)
+    prompt = build_reference_prompt(question)
     answers = ask_model_for_answers(
         prompt, REFERENCE_MODEL_NAME, api_key, 1, SINGLE_ANSWER_TEMPERATURE, ANSWER_MAX_TOKENS
     )

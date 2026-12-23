@@ -110,6 +110,16 @@ def method_needs_knowledge():
     return False
 
 
+def describe_reference_prompt():
+    """Name the prompt this run's reference answers are asked with, so every log records it."""
+    # Here the knowledge-reading versions use fewl_with_knowledge.py's own prompt, which has no styles.
+    if METHOD_NAME == "fewl_with_knowledge":
+        return "reference prompt: fewl_with_knowledge.py (with passage)"
+    if METHOD_NAME == "fewl_with_log_prob" and fewl_with_log_prob.GIVE_KNOWLEDGE_TO_REFERENCE_MODEL:
+        return "reference prompt: fewl_with_knowledge.py (with passage)"
+    return f"reference prompt: {fewl.REFERENCE_PROMPT_STYLE}"
+
+
 def read_knowledge_if_needed(raw_file_path, task_name, task_fields, log_path):
     """Read every question's knowledge passage when the method needs them; stop clearly if the task has none."""
     if not method_needs_knowledge():
@@ -231,7 +241,8 @@ def run_fewl(input_file, log_path):
     task_name = input_file.parent.name
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
-    log_message(f"Method: {METHOD_NAME} | input: {input_file} | neighbour pool: {raw_file_path}", log_path)
+    log_message(f"Method: {METHOD_NAME} | {describe_reference_prompt()} | input: {input_file} | "
+                f"neighbour pool: {raw_file_path}", log_path)
 
     # Here we look up every question's knowledge passage, only if the method reads them; this comes before
     # any model or API call, so a task without passages stops straight away.
@@ -309,7 +320,8 @@ def prepare_fewl_run(input_file, log_path):
     task_name = input_file.parent.name
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
-    log_message(f"Method: {METHOD_NAME} | input: {input_file} | neighbour pool: {raw_file_path}", log_path)
+    log_message(f"Method: {METHOD_NAME} | {describe_reference_prompt()} | input: {input_file} | "
+                f"neighbour pool: {raw_file_path}", log_path)
 
     # Here we look up every question's knowledge passage, only if the method reads them; this comes before
     # any API call, so a task without passages stops straight away.
