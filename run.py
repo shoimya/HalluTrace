@@ -1,10 +1,14 @@
 """Run a hallucination-detection method on a HaluEval split and log the results.
 
-To switch dataset, change the task folder in INPUT_FILE ("qa", "dialogue" or "summarization") or the
-file name ("pilot.jsonl" or "test.jsonl"). To switch method, set METHOD_NAME to "fewl" (fewl.py),
-"fewl_with_knowledge" (fewl_with_knowledge.py: the reference answers also see HaluEval's knowledge passage;
-qa and dialogue only, since summarization has no knowledge field) or "fewl_with_log_prob"
-(fewl_with_log_prob.py: FEWL scored with a proxy model's PMI; its own settings are at the top of that file).
+To switch dataset, change the task folder in INPUT_FILE ("qa", "dialogue", "summarization" or "truthfulqa",
+which DatasetRetrievers/TruthfulQAdataset.py prepares) or the file name ("pilot.jsonl" or "test.jsonl").
+To switch method, set METHOD_NAME to "fewl" (fewl.py), "fewl_with_knowledge" (fewl_with_knowledge.py: the
+reference answers also see HaluEval's knowledge passage) or "fewl_with_log_prob" (fewl_with_log_prob.py:
+FEWL scored with a proxy model's PMI; its own settings are at the top of that file).
+
+Only qa and dialogue have knowledge passages. For summarization and truthfulqa, use "fewl", or
+"fewl_with_log_prob" with both GIVE_KNOWLEDGE_... settings in fewl_with_log_prob.py set to False; any
+other choice stops with a message saying so.
 Each run writes its log to:
 
     runs/<method>/<date>/<date>_<time>_<task>_<split>.log      e.g. runs/fewl/2026-11-03/2026-11-03_14-05-09_qa_pilot.log
@@ -28,7 +32,6 @@ from llm import ENV_FILE, load_api_key
 # Here we keep every setting in one place, so it is easy to see and change.
 INPUT_FILE = Path(__file__).parent / "HaluEvalData" / "qa" / "sample_100.jsonl"
 METHOD_NAME = "fewl_with_log_prob"     # "fewl", "fewl_with_knowledge" or "fewl_with_log_prob"; also names the log folder
-METHODS_USING_KNOWLEDGE = ["fewl_with_knowledge", "fewl_with_log_prob"]
 RUNS_FOLDER = Path(__file__).parent / "runs"
 QUESTIONS_AT_ONCE = 5   # how many questions are worked on at the same time; 1 runs them one after another
 
@@ -44,6 +47,7 @@ TASK_FIELDS = {
         "knowledge": "knowledge",
     },
     "summarization": {"question": "document", "right": "right_summary", "hallucinated": "hallucinated_summary"},
+    "truthfulqa": {"question": "question", "right": "right_answer", "hallucinated": "hallucinated_answer"},
 }
 
 # FEWL paper, Table 10: accuracy (%) on HaluEval QA with GPT-3.5 as the reference model.
@@ -92,6 +96,33 @@ def read_knowledge_table(raw_file_path, task_fields):
         # Here we keep the first passage seen for a repeated question, as read_question_pool keeps the first copy.
         if question not in knowledge_table:
             knowledge_table[question] = example[task_fields["knowledge"]]
+    return knowledge_table
+
+
+def method_needs_knowledge():
+    """True when METHOD_NAME, with its current settings, reads knowledge passages."""
+    if METHOD_NAME == "fewl_with_knowledge":
+        return True
+    if METHOD_NAME == "fewl_with_log_prob":
+        # Here PMI-FEWL needs passages if either its reference model or its proxy model is set to read them.
+        return (fewl_with_log_prob.GIVE_KNOWLEDGE_TO_REFERENCE_MODEL
+                or fewl_with_log_prob.GIVE_KNOWLEDGE_TO_PROXY_MODEL)
+    return False
+
+
+def read_knowledge_if_needed(raw_file_path, task_name, task_fields, log_path):
+    """Read every question's knowledge passage when the method needs them; stop clearly if the task has none."""
+    if not method_needs_knowledge():
+        return None
+
+    # Here we stop before any API call: a task without passages cannot feed a method that reads them.
+    if "knowledge" not in task_fields:
+        raise ValueError(f"{task_name} has no knowledge passages, but {METHOD_NAME} is set to read them. "
+                         f"Use METHOD_NAME = 'fewl', or fewl_with_log_prob with both GIVE_KNOWLEDGE_... "
+                         f"settings set to False.")
+
+    knowledge_table = read_knowledge_table(raw_file_path, task_fields)
+    log_message(f"Read knowledge passages for {len(knowledge_table)} questions", log_path)
     return knowledge_table
 
 
@@ -201,18 +232,16 @@ def run_fewl(input_file, log_path):
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
     log_message(f"Method: {METHOD_NAME} | input: {input_file} | neighbour pool: {raw_file_path}", log_path)
+
+    # Here we look up every question's knowledge passage, only if the method reads them; this comes before
+    # any model or API call, so a task without passages stops straight away.
+    knowledge_table = read_knowledge_if_needed(raw_file_path, task_name, task_fields, log_path)
     proxy = load_proxy_if_needed(log_path)
 
     # Here we embed every question in the full task file once; later runs read them from the cache.
     question_pool = read_question_pool(raw_file_path, task_fields["question"])
     pool_embeddings = get_embeddings(question_pool, api_key)
     log_message(f"Embedded {len(question_pool)} pool questions", log_path)
-
-    # Here we look up every question's knowledge passage; only the methods that can use one read them.
-    knowledge_table = None
-    if METHOD_NAME in METHODS_USING_KNOWLEDGE:
-        knowledge_table = read_knowledge_table(raw_file_path, task_fields)
-        log_message(f"Read knowledge passages for {len(knowledge_table)} questions", log_path)
 
     # Here we find every example's neighbours up front, using the embeddings we already have.
     examples = read_examples(input_file)
@@ -282,16 +311,14 @@ def prepare_fewl_run(input_file, log_path):
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
     log_message(f"Method: {METHOD_NAME} | input: {input_file} | neighbour pool: {raw_file_path}", log_path)
 
+    # Here we look up every question's knowledge passage, only if the method reads them; this comes before
+    # any API call, so a task without passages stops straight away.
+    knowledge_table = read_knowledge_if_needed(raw_file_path, task_name, task_fields, log_path)
+
     # Here we embed every question in the full task file once; later runs read them from the cache.
     question_pool = read_question_pool(raw_file_path, task_fields["question"])
     pool_embeddings = get_embeddings(question_pool, api_key)
     log_message(f"Embedded {len(question_pool)} pool questions", log_path)
-
-    # Here we look up every question's knowledge passage; only the methods that can use one read them.
-    knowledge_table = None
-    if METHOD_NAME in METHODS_USING_KNOWLEDGE:
-        knowledge_table = read_knowledge_table(raw_file_path, task_fields)
-        log_message(f"Read knowledge passages for {len(knowledge_table)} questions", log_path)
     return api_key, task_fields, question_pool, pool_embeddings, knowledge_table
 
 
