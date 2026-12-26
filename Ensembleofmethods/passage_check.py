@@ -8,6 +8,8 @@ combination with the other methods useful (combine_scores.py).
 
 Beside HHEM it scores a shortcut baseline, "is the answer copied word for word from the passage?",
 because HaluEval's right answers are often spans of the passage. HHEM is only interesting if it beats that.
+It also scores the two shortcuts together, with no model at all: "pick the copied answer; if both or
+neither are copied, pick the shorter one". Any method claim on HaluEval QA has to be read against it.
 
 Run it with Debug in VS Code or, from the HalluTrace folder:
 
@@ -30,6 +32,10 @@ The run picks up where it stopped: questions already in the scores file are skip
 #     in_passage(C) = 1 if clean(C) appears word for word inside clean(K), else 0
 #                     clean = lower case, runs of spaces squeezed to one, a final full stop removed
 # A question counts as right when score(right answer) > score(hallucinated answer); a tie is a miss.
+#
+# The two-rule shortcut (copy_then_shorter), for right answer A and hallucinated answer B:
+#     if in_passage(A) != in_passage(B):  right when in_passage(A) = 1        the copied answer wins
+#     otherwise:                          right when len(A) < len(B)          the shorter answer wins (equal = miss)
 
 import json
 import os
@@ -80,6 +86,23 @@ def compute_in_passage(answer, knowledge):
     if not cleaned_answer:
         return 0.0
     return 1.0 if cleaned_answer in clean_text(knowledge) else 0.0
+
+
+def find_copy_then_shorter_wins(records, examples):
+    """For each question, True when the two-rule shortcut (copied answer, else shorter answer) picks the right one."""
+    wins = {}
+    for question_index, record in records.items():
+        right_copied = record["right_answer_scores"]["in_passage"]
+        hallucinated_copied = record["hallucinated_answer_scores"]["in_passage"]
+
+        # Here exactly one answer is copied from the passage, so the copy rule decides.
+        if right_copied != hallucinated_copied:
+            wins[question_index] = right_copied > hallucinated_copied
+
+        # Here both or neither are copied, so the length rule decides.
+        else:
+            wins[question_index] = combine_scores.right_answer_is_shorter(examples[question_index])
+    return wins
 
 
 # ----- The judge model -----
@@ -186,7 +209,7 @@ def score_all_questions(examples, judge, scores_file):
 
 
 def main():
-    """Score every question of DATASET_FILE with HHEM and the copy baseline, then log their accuracy."""
+    """Score every question of DATASET_FILE with HHEM and the copy baseline, then log their accuracy and the two-rule shortcut's."""
     log_path = run.build_log_path(METHOD_NAME, DATASET_FILE)
     examples = read_examples(DATASET_FILE)
     run.log_message(f"Method: {METHOD_NAME} | judge: {JUDGE_MODEL_ID} | hypothesis: {HYPOTHESIS_TEMPLATE!r} | "
@@ -203,6 +226,7 @@ def main():
     named_wins = []
     for row_name in ("hhem", "in_passage"):
         named_wins.append((row_name, combine_scores.find_wins(records, row_name)))
+    named_wins.append(("copy_then_shorter", find_copy_then_shorter_wins(records, examples)))
     combine_scores.log_accuracy_table("Accuracy", named_wins, examples, log_path)
     print(f"Log saved to {log_path}")
 
