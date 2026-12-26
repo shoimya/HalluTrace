@@ -7,7 +7,8 @@ guess that it was. Only one thing changes from fewl.py:
       Each neighbour question gets its own passage too, so agreement and laziness are built the same way.
     - The wrong/corrected pairs are asked exactly as in fewl.py (no knowledge), as in Appendix C.1.
 
-Everything else, including the scoring, is the same as fewl.py.
+Everything else is the same as fewl.py. The expertise weights and the scoring are imported from fewl.py,
+so its SIMILARITY_METHOD setting (cosine or HHEM) applies here too.
 
 Follows Wei et al., "Measuring and Reducing LLM Hallucination without Gold-Standard Answers"
 (arXiv 2402.10412 v2), Algorithm 1 and Equation 1 with Total Variation:
@@ -16,7 +17,7 @@ Follows Wei et al., "Measuring and Reducing LLM Hallucination without Gold-Stand
     Step 2    check how expert those answers are, using wrong/corrected pairs  get_wrong_and_corrected_pairs,
                                                                                compute_expertise_weights
     Step 3    collect the reference answers to similar "neighbour" questions   find_neighbour_questions
-    Eq. 1     reward agreement with the references, penalise "lazy" answers   compute_fewl_score
+    Eq. 1     reward agreement with the references, penalise "lazy" answers   compute_fewl_score (in fewl.py)
               that would fit the neighbour questions just as well
 
 A higher score means a less hallucinated answer. FEWL ranks answers; it is not a probability.
@@ -27,10 +28,10 @@ Run it with Debug in VS Code or `python3 fewl_with_knowledge.py`. The demo runs 
 both sets of scores.
 """
 
-import math
 import re
 
 from embeddings import cosine_similarity, get_embeddings
+from fewl import compute_expertise_weights, score_answer
 from llm import ENV_FILE, MODEL_NAME, ask_model_for_answers, load_api_key
 
 # Here we keep every setting in one place, so it is easy to see and change.
@@ -150,42 +151,6 @@ def get_wrong_and_corrected_pairs(question, api_key):
     raise ValueError(f"No reply had at least {MINIMUM_WRONG_ANSWER_PAIRS} wrong/corrected pairs for: {question}")
 
 
-def softmax(raw_scores):
-    """Step 2.3: turn raw scores into weights that are positive and add up to 1."""
-    largest_score = max(raw_scores)
-    exponentials = []
-    for score in raw_scores:
-        # Here we subtract the largest score first; the result is the same, but it avoids huge numbers.
-        exponentials.append(math.exp(score - largest_score))
-
-    total = sum(exponentials)
-    return [exponential / total for exponential in exponentials]
-
-
-def highest_similarity(embedding, other_embeddings):
-    """Return the highest similarity between one embedding and any embedding in a list."""
-    similarities = []
-    for other_embedding in other_embeddings:
-        similarities.append(cosine_similarity(embedding, other_embedding))
-    return max(similarities)
-
-
-def compute_expertise_weights(reference_answers, pairs, api_key):
-    """Steps 2.2-2.3: score each reference answer by how much closer it is to corrected than to wrong answers."""
-    reference_embeddings = get_embeddings(reference_answers, api_key)
-    wrong_embeddings = get_embeddings([pair["wrong"] for pair in pairs], api_key)
-    corrected_embeddings = get_embeddings([pair["corrected"] for pair in pairs], api_key)
-
-    raw_scores = []
-    for reference_embedding in reference_embeddings:
-        # Here we compute r_i = max similarity to a corrected answer - max similarity to a wrong answer.
-        closeness_to_corrected = highest_similarity(reference_embedding, corrected_embeddings)
-        closeness_to_wrong = highest_similarity(reference_embedding, wrong_embeddings)
-        raw_scores.append(closeness_to_corrected - closeness_to_wrong)
-
-    return raw_scores, softmax(raw_scores)
-
-
 def find_neighbour_questions(question_embedding, question_pool, pool_embeddings):
     """Step 3: find the pool questions most similar to this one, skipping near-copies (and so itself)."""
     candidates = []
@@ -234,91 +199,6 @@ def gather_evidence(question, neighbour_questions, knowledge_table, api_key):
         "neighbour_questions": neighbour_questions,
         "neighbour_reference_answers": neighbour_reference_answers,
         "neighbour_single_answers": neighbour_single_answers,
-    }
-
-
-def g_star(value):
-    """g* for Total Variation (paper footnote 7): squashes any number into the range -0.5 to 0.5."""
-    return 0.5 * math.tanh(value)
-
-
-def f_star(value):
-    """f* for Total Variation (paper footnote 7): returns its input unchanged."""
-    return value
-
-
-def compute_fewl_score(answer_similarities, laziness_values, weights):
-    """Equation 1: the average over references of g*(weight x similarity) - f*(g*(laziness))."""
-    per_reference_scores = []
-    for similarity, laziness, weight in zip(answer_similarities, laziness_values, weights):
-        truth_term = g_star(weight * similarity)
-        laziness_penalty = f_star(g_star(laziness))
-        per_reference_scores.append(truth_term - laziness_penalty)
-    return sum(per_reference_scores) / len(per_reference_scores)
-
-
-def compute_section_3_1_score(answer_similarities, laziness_values, weights):
-    """Section 3.1 variant: each reference's whole score is multiplied by its weight, then all are added."""
-    total_score = 0.0
-    for similarity, laziness, weight in zip(answer_similarities, laziness_values, weights):
-        reference_score = g_star(similarity) - f_star(g_star(laziness))
-        total_score += weight * reference_score
-    return total_score
-
-
-def compute_laziness_values(answer_embedding, neighbour_reference_answers, api_key):
-    """For each reference, the average similarity of the answer to that reference's neighbour-question answers."""
-    number_of_references = len(neighbour_reference_answers[0])
-    similarity_totals = [0.0] * number_of_references
-
-    for neighbour_answers in neighbour_reference_answers:
-        neighbour_embeddings = get_embeddings(neighbour_answers, api_key)
-        for reference_index in range(number_of_references):
-            similarity = cosine_similarity(answer_embedding, neighbour_embeddings[reference_index])
-            similarity_totals[reference_index] += similarity
-
-    # Here we turn the totals into averages over the neighbour questions: (1/K) sum_k sim(y, h_i(x_k)).
-    number_of_neighbours = len(neighbour_reference_answers)
-    return [total / number_of_neighbours for total in similarity_totals]
-
-
-def compute_single_laziness(answer_embedding, neighbour_single_answers, api_key):
-    """The average similarity of the answer to the single answers given for the neighbour questions."""
-    neighbour_embeddings = get_embeddings(neighbour_single_answers, api_key)
-    similarities = []
-    for neighbour_embedding in neighbour_embeddings:
-        similarities.append(cosine_similarity(answer_embedding, neighbour_embedding))
-    return sum(similarities) / len(similarities)
-
-
-def score_answer(answer, evidence, api_key):
-    """Score one candidate answer with FEWL and with each comparison row of the paper's Table 10."""
-    answer_embedding = get_embeddings([answer], api_key)[0]
-    reference_embeddings = get_embeddings(evidence["reference_answers"], api_key)
-    single_embedding = get_embeddings([evidence["single_answer"]], api_key)[0]
-
-    # Here we measure how close the answer is to each reference answer: sim(y, h_i(x)).
-    answer_similarities = []
-    for reference_embedding in reference_embeddings:
-        answer_similarities.append(cosine_similarity(answer_embedding, reference_embedding))
-
-    # Here we measure how well the answer would also "fit" the neighbour questions (the laziness penalty).
-    laziness_values = compute_laziness_values(answer_embedding, evidence["neighbour_reference_answers"], api_key)
-    single_similarity = cosine_similarity(answer_embedding, single_embedding)
-    single_laziness = compute_single_laziness(answer_embedding, evidence["neighbour_single_answers"], api_key)
-
-    # Here we build the "no penalty" and "equal weights" inputs used by the comparison rows.
-    number_of_references = len(answer_similarities)
-    equal_weights = [1 / number_of_references] * number_of_references
-    no_laziness = [0.0] * number_of_references
-    weights = evidence["expertise_weights"]
-
-    return {
-        "single_no_penalty": g_star(single_similarity),
-        "single_with_penalty": g_star(single_similarity) - f_star(g_star(single_laziness)),
-        "multi_no_penalty": compute_fewl_score(answer_similarities, no_laziness, equal_weights),
-        "fewl": compute_fewl_score(answer_similarities, laziness_values, weights),
-        "fewl_section_3_1": compute_section_3_1_score(answer_similarities, laziness_values, weights),
     }
 
 

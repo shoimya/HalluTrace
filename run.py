@@ -241,8 +241,8 @@ def run_fewl(input_file, log_path):
     task_name = input_file.parent.name
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
-    log_message(f"Method: {METHOD_NAME} | {describe_reference_settings()} | input: {input_file} | "
-                f"neighbour pool: {raw_file_path}", log_path)
+    log_message(f"Method: {METHOD_NAME} | {describe_reference_settings()} | similarity: {fewl.SIMILARITY_METHOD} | "
+                f"input: {input_file} | neighbour pool: {raw_file_path}", log_path)
 
     # Here we look up every question's knowledge passage, only if the method reads them; this comes before
     # any model or API call, so a task without passages stops straight away.
@@ -320,8 +320,8 @@ def prepare_fewl_run(input_file, log_path):
     task_name = input_file.parent.name
     task_fields = TASK_FIELDS[task_name]
     raw_file_path = input_file.parent.parent / "raw" / f"{task_name}_data.json"
-    log_message(f"Method: {METHOD_NAME} | {describe_reference_settings()} | input: {input_file} | "
-                f"neighbour pool: {raw_file_path}", log_path)
+    log_message(f"Method: {METHOD_NAME} | {describe_reference_settings()} | similarity: {fewl.SIMILARITY_METHOD} | "
+                f"input: {input_file} | neighbour pool: {raw_file_path}", log_path)
 
     # Here we look up every question's knowledge passage, only if the method reads them; this comes before
     # any API call, so a task without passages stops straight away.

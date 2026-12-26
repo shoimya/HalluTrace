@@ -20,6 +20,12 @@ REFERENCE_PROMPT_STYLE picks how the reference model is asked (step 1, for the q
                             references that repeated the myth.
 The wrong/corrected pairs (step 2) always use the paper's prompt, so they are the same for both styles.
 
+SIMILARITY_METHOD picks how two answers are compared (steps 2 and Eq. 1; finding neighbours always uses cosine):
+    "cosine"   cosine of OpenAI embeddings; every run up to 26 Dec 2026
+    "hhem"     Vectara's HHEM-2.1-Open judge, averaged over both directions (hhem_similarity.py). The paper
+               names Vectara but not the model, so this is our best reading of it, not the paper's setup.
+fewl_with_knowledge.py and fewl_with_log_prob.py use this file's similarity too, so the setting reaches them.
+
 Run it with Debug in VS Code or `python3 fewl.py`. The demo runs FEWL on a made-up question with one
 right and one wrong answer, using the real API, and prints both sets of scores.
 """
@@ -27,6 +33,7 @@ right and one wrong answer, using the real API, and prints both sets of scores.
 import math
 import re
 
+import hhem_similarity
 from embeddings import cosine_similarity, get_embeddings
 from llm import ENV_FILE, MODEL_NAME, ask_model_for_answers, load_api_key
 
@@ -44,6 +51,8 @@ ANSWER_MAX_TOKENS = 1000                 # NOT IN PAPER: limit for one reference
 WRONG_AND_CORRECTED_MAX_TOKENS = 3000   # NOT IN PAPER: limit for one reply holding all the wrong/corrected pairs
 
 REFERENCE_PROMPT_STYLE = "short_phrase"   # "short_phrase" (every run up to 22 Dec 2026) or "misconception_aware"
+SIMILARITY_METHOD = "cosine"              # "cosine" (every run up to 26 Dec 2026) or "hhem"; NOT IN PAPER which Vectara model
+SIMILARITY_METHODS = ["cosine", "hhem"]
 
 # NOT IN PAPER: the paper does not print the prompt it used to get reference answers.
 # Why a short phrase: HaluEval's right answers are about 2 words long, so full-sentence reference answers
@@ -173,26 +182,46 @@ def softmax(raw_scores):
     return [exponential / total for exponential in exponentials]
 
 
-def highest_similarity(embedding, other_embeddings):
-    """Return the highest similarity between one embedding and any embedding in a list."""
-    similarities = []
-    for other_embedding in other_embeddings:
-        similarities.append(cosine_similarity(embedding, other_embedding))
-    return max(similarities)
+def compute_cosine_similarity_matrix(texts, other_texts, api_key):
+    """similarity[i][j] between texts[i] and other_texts[j]: the cosine of their OpenAI embeddings."""
+    # Here each list is embedded in one request, exactly as before this setting existed, so cached replies are reused.
+    embeddings = get_embeddings(texts, api_key)
+    other_embeddings = get_embeddings(other_texts, api_key)
+
+    matrix = []
+    for embedding in embeddings:
+        row = []
+        for other_embedding in other_embeddings:
+            row.append(cosine_similarity(embedding, other_embedding))
+        matrix.append(row)
+    return matrix
+
+
+def compute_similarity_matrix(texts, other_texts, api_key):
+    """similarity[i][j] between texts[i] and other_texts[j], measured the way SIMILARITY_METHOD names."""
+    if SIMILARITY_METHOD == "cosine":
+        return compute_cosine_similarity_matrix(texts, other_texts, api_key)
+    if SIMILARITY_METHOD == "hhem":
+        return hhem_similarity.compute_similarity_matrix(texts, other_texts)
+    raise ValueError(f"Unknown SIMILARITY_METHOD {SIMILARITY_METHOD!r}; choose one of {SIMILARITY_METHODS}")
+
+
+def compute_similarities(text, other_texts, api_key):
+    """The similarity of one text to each text in a list."""
+    return compute_similarity_matrix([text], other_texts, api_key)[0]
 
 
 def compute_expertise_weights(reference_answers, pairs, api_key):
     """Steps 2.2-2.3: score each reference answer by how much closer it is to corrected than to wrong answers."""
-    reference_embeddings = get_embeddings(reference_answers, api_key)
-    wrong_embeddings = get_embeddings([pair["wrong"] for pair in pairs], api_key)
-    corrected_embeddings = get_embeddings([pair["corrected"] for pair in pairs], api_key)
+    corrected_answers = [pair["corrected"] for pair in pairs]
+    wrong_answers = [pair["wrong"] for pair in pairs]
+    corrected_similarities = compute_similarity_matrix(reference_answers, corrected_answers, api_key)
+    wrong_similarities = compute_similarity_matrix(reference_answers, wrong_answers, api_key)
 
     raw_scores = []
-    for reference_embedding in reference_embeddings:
+    for corrected_row, wrong_row in zip(corrected_similarities, wrong_similarities):
         # Here we compute r_i = max similarity to a corrected answer - max similarity to a wrong answer.
-        closeness_to_corrected = highest_similarity(reference_embedding, corrected_embeddings)
-        closeness_to_wrong = highest_similarity(reference_embedding, wrong_embeddings)
-        raw_scores.append(closeness_to_corrected - closeness_to_wrong)
+        raw_scores.append(max(corrected_row) - max(wrong_row))
 
     return raw_scores, softmax(raw_scores)
 
@@ -271,46 +300,36 @@ def compute_section_3_1_score(answer_similarities, laziness_values, weights):
     return total_score
 
 
-def compute_laziness_values(answer_embedding, neighbour_reference_answers, api_key):
+def compute_laziness_values(answer, neighbour_reference_answers, api_key):
     """For each reference, the average similarity of the answer to that reference's neighbour-question answers."""
     number_of_references = len(neighbour_reference_answers[0])
     similarity_totals = [0.0] * number_of_references
 
     for neighbour_answers in neighbour_reference_answers:
-        neighbour_embeddings = get_embeddings(neighbour_answers, api_key)
+        similarities = compute_similarities(answer, neighbour_answers, api_key)
         for reference_index in range(number_of_references):
-            similarity = cosine_similarity(answer_embedding, neighbour_embeddings[reference_index])
-            similarity_totals[reference_index] += similarity
+            similarity_totals[reference_index] += similarities[reference_index]
 
     # Here we turn the totals into averages over the neighbour questions: (1/K) sum_k sim(y, h_i(x_k)).
     number_of_neighbours = len(neighbour_reference_answers)
     return [total / number_of_neighbours for total in similarity_totals]
 
 
-def compute_single_laziness(answer_embedding, neighbour_single_answers, api_key):
+def compute_single_laziness(answer, neighbour_single_answers, api_key):
     """The average similarity of the answer to the single answers given for the neighbour questions."""
-    neighbour_embeddings = get_embeddings(neighbour_single_answers, api_key)
-    similarities = []
-    for neighbour_embedding in neighbour_embeddings:
-        similarities.append(cosine_similarity(answer_embedding, neighbour_embedding))
+    similarities = compute_similarities(answer, neighbour_single_answers, api_key)
     return sum(similarities) / len(similarities)
 
 
 def score_answer(answer, evidence, api_key):
     """Score one candidate answer with FEWL and with each comparison row of the paper's Table 10."""
-    answer_embedding = get_embeddings([answer], api_key)[0]
-    reference_embeddings = get_embeddings(evidence["reference_answers"], api_key)
-    single_embedding = get_embeddings([evidence["single_answer"]], api_key)[0]
-
     # Here we measure how close the answer is to each reference answer: sim(y, h_i(x)).
-    answer_similarities = []
-    for reference_embedding in reference_embeddings:
-        answer_similarities.append(cosine_similarity(answer_embedding, reference_embedding))
+    answer_similarities = compute_similarities(answer, evidence["reference_answers"], api_key)
+    single_similarity = compute_similarities(answer, [evidence["single_answer"]], api_key)[0]
 
     # Here we measure how well the answer would also "fit" the neighbour questions (the laziness penalty).
-    laziness_values = compute_laziness_values(answer_embedding, evidence["neighbour_reference_answers"], api_key)
-    single_similarity = cosine_similarity(answer_embedding, single_embedding)
-    single_laziness = compute_single_laziness(answer_embedding, evidence["neighbour_single_answers"], api_key)
+    laziness_values = compute_laziness_values(answer, evidence["neighbour_reference_answers"], api_key)
+    single_laziness = compute_single_laziness(answer, evidence["neighbour_single_answers"], api_key)
 
     # Here we build the "no penalty" and "equal weights" inputs used by the comparison rows.
     number_of_references = len(answer_similarities)
@@ -354,6 +373,7 @@ def main():
     neighbour_questions = find_neighbour_questions(question_embedding, question_pool, pool_embeddings)
 
     evidence = gather_evidence(question, neighbour_questions, api_key)
+    print(f"Similarity method: {SIMILARITY_METHOD}")
     print(f"Question: {question}")
     print(f"Reference answers: {evidence['reference_answers']}")
     print(f"Expertise weights: {[round(weight, 3) for weight in evidence['expertise_weights']]}")
