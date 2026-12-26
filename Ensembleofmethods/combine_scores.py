@@ -27,6 +27,10 @@ runs/combine_scores/<date>/<date>_<time>_qa_test.log, a block like:
       fused (label-free)                ...
 
 A signal whose file does not exist yet (for example before passage_check.py has run) is skipped with a note.
+
+With HELD_OUT_SPLIT = True it runs a held-out check instead: the questions are split in two halves with a
+fixed seed, the combination whose fusion scores best on the choosing half is picked, and only that
+combination is logged, on the reporting half. This answers "was the best combination picked on test data?".
 """
 
 # ----- Formulas -----
@@ -44,9 +48,16 @@ A signal whose file does not exist yet (for example before passage_check.py has 
 #     easy     = the right answer has fewer characters than the hallucinated one
 #     hard     = every other question
 #     balanced = (easy accuracy + hard accuracy) / 2       the shortcut alone scores 50 here
+#
+# Held-out check (HELD_OUT_SPLIT = True):
+#     shuffle all question indices with SPLIT_SEED, cut in the middle: choosing half, reporting half
+#     chosen = the combination with the highest fused accuracy on the choosing half (first one wins a tie)
+#     report = the chosen combination's table on the reporting half only
+# scale_s is still taken over all shared questions: it uses no labels, so it leaks nothing about the answers.
 
 import json
 import math
+import random
 import sys
 from pathlib import Path
 
@@ -55,10 +66,12 @@ REPO_FOLDER = Path(__file__).parent.parent
 RUNS_FOLDER = REPO_FOLDER / "runs"
 DATASET_FILE = REPO_FOLDER / "HaluEvalData" / "qa" / "test.jsonl"
 METHOD_NAME = "combine_scores"          # names the log folder: runs/combine_scores/
-COSINE_LOG = RUNS_FOLDER / "fewl_with_knowledge" / "2026-12-01" / "2026-12-01_19-56-56_qa_test.log"
+COSINE_LOG = RUNS_FOLDER / "fewl_with_knowledge" / "2026-12-26" / "2026-12-26_02-22-21_qa_test.log"   # VM, same evidence as PMI_LOG
 PMI_LOG = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-21" / "2026-12-21_17-14-07_qa_test.log"
 RESCORE_FILE = RUNS_FOLDER / "rescore_pmi_from_cache" / "2026-12-21_17-14-07_qa_test_scores.jsonl"
 PASSAGE_FILE = RUNS_FOLDER / "passage_check" / "qa_test_scores.jsonl"
+HELD_OUT_SPLIT = False                  # True: pick the best combination on one half, report it on the other half
+SPLIT_SEED = 42                         # fixes which questions land in which half
 
 # Here each signal is named, with the file it is read from and the score row inside that file.
 SIGNALS = {
@@ -280,18 +293,24 @@ def find_shared_questions(gap_tables):
     return sorted(shared_indices)
 
 
-def score_combination(combination, gap_tables, examples, log_path):
-    """Fuse one combination of signals and log its accuracy next to each signal on its own."""
+def can_combine(combination, gap_tables, log_path):
+    """True when every signal of the combination was read and they share questions; otherwise log why not."""
     missing_signals = [signal_name for signal_name in combination if signal_name not in gap_tables]
     if missing_signals:
         run.log_message(f"\n{' + '.join(combination)}: skipped, missing {', '.join(missing_signals)}", log_path)
-        return
+        return False
 
     chosen_gap_tables = [gap_tables[signal_name] for signal_name in combination]
-    question_indices = find_shared_questions(chosen_gap_tables)
-    if not question_indices:
+    if not find_shared_questions(chosen_gap_tables):
         run.log_message(f"\n{' + '.join(combination)}: skipped, the signals share no questions", log_path)
-        return
+        return False
+    return True
+
+
+def build_combination_wins(combination, gap_tables):
+    """For one combination: each signal's wins and the fused wins, on the questions all its signals share."""
+    chosen_gap_tables = [gap_tables[signal_name] for signal_name in combination]
+    question_indices = find_shared_questions(chosen_gap_tables)
 
     # Here each signal on its own wins a question when its gap is above 0; the fusion likewise.
     named_wins = []
@@ -301,19 +320,88 @@ def score_combination(combination, gap_tables, examples, log_path):
     fused_gaps = fuse_gaps(chosen_gap_tables, question_indices)
     fused_wins = {question_index: fused_gaps[question_index] > 0 for question_index in question_indices}
     named_wins.append(("fused (label-free)", fused_wins))
+    return named_wins
 
+
+def score_combination(combination, gap_tables, examples, log_path):
+    """Fuse one combination of signals and log its accuracy next to each signal on its own."""
+    if not can_combine(combination, gap_tables, log_path):
+        return
+    named_wins = build_combination_wins(combination, gap_tables)
     log_accuracy_table("\n" + " + ".join(combination), named_wins, examples, log_path)
 
 
+# ----- Held-out check: choose on one half, report on the other -----
+
+def split_into_two_halves(number_of_questions):
+    """Shuffle the question indices with a fixed seed and cut them in two: a choosing half and a reporting half."""
+    question_indices = list(range(number_of_questions))
+
+    # Here the fixed seed puts the same questions in the same half on every run and on every machine.
+    random.Random(SPLIT_SEED).shuffle(question_indices)
+    middle = number_of_questions // 2
+    return set(question_indices[:middle]), set(question_indices[middle:])
+
+
+def keep_questions(wins, kept_indices):
+    """Only the wins of the questions in kept_indices."""
+    kept_wins = {}
+    for question_index, won in wins.items():
+        if question_index in kept_indices:
+            kept_wins[question_index] = won
+    return kept_wins
+
+
+def choose_and_report_on_held_out_half(gap_tables, examples, log_path):
+    """Pick the combination whose fusion scores best on the choosing half, then log only it, on the reporting half."""
+    choosing_half, reporting_half = split_into_two_halves(len(examples))
+    run.log_message(f"\nHeld-out check (seed {SPLIT_SEED}): {len(choosing_half)} choosing questions, "
+                    f"{len(reporting_half)} reporting questions", log_path)
+
+    # Here every combination is scored on the choosing half only, and the best one is remembered.
+    best_combination = None
+    best_accuracy = -1.0
+    best_named_wins = None
+    for combination in COMBINATIONS:
+        if not can_combine(combination, gap_tables, log_path):
+            continue
+        named_wins = build_combination_wins(combination, gap_tables)
+        choosing_wins = keep_questions(named_wins[-1][1], choosing_half)
+        accuracy = percent(sum(choosing_wins.values()), len(choosing_wins))
+        run.log_message(f"  choosing half: {' + '.join(combination):45} fused {accuracy:5.1f}   "
+                        f"({len(choosing_wins)} questions)", log_path)
+
+        # Here a strictly higher accuracy is needed to replace the best so far, so the first one wins a tie.
+        if accuracy > best_accuracy:
+            best_combination = combination
+            best_accuracy = accuracy
+            best_named_wins = named_wins
+
+    if best_combination is None:
+        run.log_message("No combination could be scored, so there is nothing to report.", log_path)
+        return
+
+    # Here the chosen combination, and each of its signals, is scored on the reporting half only.
+    reporting_named_wins = []
+    for name, wins in best_named_wins:
+        reporting_named_wins.append((name, keep_questions(wins, reporting_half)))
+    log_accuracy_table(f"\nReporting half, chosen combination: {' + '.join(best_combination)}",
+                       reporting_named_wins, examples, log_path)
+
+
 def main():
-    """Read every available signal, then fuse and score each combination in COMBINATIONS."""
+    """Read every available signal, then fuse and score each combination (or run the held-out check)."""
     log_path = run.build_log_path(METHOD_NAME, DATASET_FILE)
     examples = read_examples(DATASET_FILE)
-    run.log_message(f"Method: {METHOD_NAME} | dataset: {DATASET_FILE} ({len(examples)} questions)", log_path)
+    run.log_message(f"Method: {METHOD_NAME} | dataset: {DATASET_FILE} ({len(examples)} questions) | "
+                    f"held-out split: {HELD_OUT_SPLIT}", log_path)
 
     gap_tables = load_available_signals(SIGNALS, examples, log_path)
-    for combination in COMBINATIONS:
-        score_combination(combination, gap_tables, examples, log_path)
+    if HELD_OUT_SPLIT:
+        choose_and_report_on_held_out_half(gap_tables, examples, log_path)
+    else:
+        for combination in COMBINATIONS:
+            score_combination(combination, gap_tables, examples, log_path)
     print(f"Log saved to {log_path}")
 
 
