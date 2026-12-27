@@ -66,7 +66,7 @@ from pathlib import Path
 # Here we keep every setting in one place, so it is easy to see and change.
 REPO_FOLDER = Path(__file__).parent.parent
 RUNS_FOLDER = REPO_FOLDER / "runs"
-LOG_FILE = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-21" / "2026-12-21_17-14-07_qa_test.log"   # 1.5B, natural wording
+LOG_FILE = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-26" / "2026-12-26_18-52-46_qa_test.log"   # 1.5B, natural wording, all 9,990
 DATASET_FILE = REPO_FOLDER / "HaluEvalData" / "qa" / "test.jsonl"   # the file the run in LOG_FILE read
 METHOD_NAME = "rescore_pmi_from_cache"     # names the output folder: runs/rescore_pmi_from_cache/
 AGREEMENT_WAYS = ["mean", "minimum", "first_token", "log_odds"]

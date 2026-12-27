@@ -45,7 +45,9 @@ MODEL_PRECISION = torch.float32               # full precision: no quantization,
 
 
 def pick_device():
-    """Use the Mac's GPU ("mps") when it is available, otherwise the CPU."""
+    """Use an NVIDIA GPU ("cuda", as on the VM) or the Mac's GPU ("mps") when one is available, otherwise the CPU."""
+    if torch.cuda.is_available():
+        return "cuda"
     if torch.backends.mps.is_available():
         return "mps"
     return "cpu"

@@ -67,8 +67,10 @@ RUNS_FOLDER = REPO_FOLDER / "runs"
 DATASET_FILE = REPO_FOLDER / "HaluEvalData" / "qa" / "test.jsonl"
 METHOD_NAME = "combine_scores"          # names the log folder: runs/combine_scores/
 COSINE_LOG = RUNS_FOLDER / "fewl_with_knowledge" / "2026-12-26" / "2026-12-26_02-22-21_qa_test.log"   # VM, same evidence as PMI_LOG
-PMI_LOG = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-21" / "2026-12-21_17-14-07_qa_test.log"
-RESCORE_FILE = RUNS_FOLDER / "rescore_pmi_from_cache" / "2026-12-21_17-14-07_qa_test_scores.jsonl"
+PMI_LOG = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-26" / "2026-12-26_18-52-46_qa_test.log"   # natural wording, all 9,990
+RESCORE_FILE = RUNS_FOLDER / "rescore_pmi_from_cache" / "2026-12-26_18-52-46_qa_test_scores.jsonl"
+HHEM_FEWL_LOG = RUNS_FOLDER / "fewl_with_knowledge" / "2026-12-26" / "2026-12-26_18-24-18_qa_test.log"   # FEWL, HHEM similarity
+PMI_HHEM_WEIGHTS_LOG = RUNS_FOLDER / "fewl_with_log_prob" / "2026-12-26" / "2026-12-26_18-40-26_qa_test.log"   # PMI, HHEM expertise weights
 PASSAGE_FILE = RUNS_FOLDER / "passage_check" / "qa_test_scores.jsonl"
 HELD_OUT_SPLIT = False                  # True: pick the best combination on one half, report it on the other half
 SPLIT_SEED = 42                         # fixes which questions land in which half
@@ -81,6 +83,8 @@ SIGNALS = {
     "pmi_subtract_before_squash": (RESCORE_FILE, "subtract_before_squash"),
     "hhem": (PASSAGE_FILE, "hhem"),
     "in_passage": (PASSAGE_FILE, "in_passage"),     # the copy shortcut, to check what HHEM adds beyond it
+    "hhem_fewl": (HHEM_FEWL_LOG, "multi_no_penalty"),            # FEWL with HHEM in place of cosine
+    "pmi_hhem_weights": (PMI_HHEM_WEIGHTS_LOG, "multi_no_penalty"),   # PMI-FEWL whose expertise weights use HHEM
 }
 
 # Here each combination lists the signals to add up.
@@ -91,6 +95,13 @@ COMBINATIONS = [
     ["cosine", "hhem"],
     ["cosine", "pmi", "hhem"],
     ["cosine", "pmi", "in_passage"],
+    # Here the ablation: does PMI add anything once the copy shortcut is in, and does cosine?
+    ["cosine", "in_passage"],
+    ["pmi", "in_passage"],
+    # Here the same fusions built on HHEM: FEWL with HHEM, paired with the PMI run whose weights also use HHEM.
+    ["hhem_fewl", "pmi_hhem_weights"],
+    ["hhem_fewl", "in_passage"],
+    ["hhem_fewl", "pmi_hhem_weights", "in_passage"],
 ]
 
 # Here we let Python find the HalluTrace files one folder up (run.py and the dataset reader).
